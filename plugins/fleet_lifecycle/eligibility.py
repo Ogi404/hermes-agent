@@ -36,7 +36,7 @@ def _held(conn, task_id, expected=None):
     return row, contract
 
 
-def _gate(scope, plan, row):
+def _gate(scope, plan, row, *, recover=False):
     from hermes_cli import kanban_db as kb, kanban_db_notify as notify
     native = Native(plan)
     proof = 'held-eligibility:v1:' + digest(canonical(scope))
@@ -44,8 +44,14 @@ def _gate(scope, plan, row):
     with native.connect(True) as conn:
         with kb.write_txn(conn):
             _held(conn, row['id'], row)
-            require(not conn.execute('SELECT 1 FROM tasks WHERE idempotency_key=?', (key,)).fetchone(),
-                    'eligibility_interrupted')
+            existing = conn.execute('SELECT * FROM tasks WHERE idempotency_key=?', (key,)).fetchone()
+            if existing is not None:
+                from plugins.fleet_lifecycle.flow_gate_requests import carrier
+                body = ('Existing held source readiness only; same native task remains blocked. '
+                        'Independent scope review and authenticated Slack approval required. '
+                        'No staging, admission, worker, product edits or execution. Proof: ' + proof)
+                return carrier(conn, plan, existing, title='Source eligibility review: '+row['title'],
+                               body=body, key=key, recover=recover)
             gate_id = kb.create_task(
                 conn, title='Source eligibility review: ' + row['title'],
                 body=('Existing held source readiness only; same native task remains blocked. '
@@ -82,12 +88,14 @@ def prepare_eligibility(policy, task_id, proposal, *, board, runtime_factory=Non
         prior = ledger.load(key)
         if prior is not None:
             require(prior['scope'] == scope, 'eligibility_scope_changed')
-            require(prior['stage'] == 'awaiting_approval' and prior['intent'] is None,
-                    'eligibility_already_attempted')
-            return prior['result']
-        state = {'scope': scope, 'stage': 'preparing', 'intent': 'create_gate'}
-        ledger.save(key, state)
-        gate_id, gate_frozen = _gate(scope, plan, row)
+            if prior['stage'] == 'awaiting_approval' and prior['intent'] is None:
+                return prior['result']
+            require(prior['stage'] == 'preparing' and prior['intent'] == 'create_gate', 'eligibility_already_attempted')
+            state = prior
+        else:
+            state = {'scope': scope, 'stage': 'preparing', 'intent': 'create_gate'}
+            ledger.save(key, state)
+        gate_id, gate_frozen = _gate(scope, plan, row, recover=prior is not None)
         result = {'stage': 'awaiting_eligibility_review', 'board': board, 'task_id': task_id,
                   'gate_task_id': gate_id, 'source_sha': plan.data['source_sha'],
                   'held_plan_hash': plan.digest, 'scope_sha256': digest(canonical(scope)),
@@ -207,13 +215,20 @@ def _refresh_native(native, state, ready):
     return ready['contract_sha256']
 
 
-def publish_eligibility(policy, task_id, *, board, read_issue, update_issue,
-                        normalize_source, runtime_factory=None):
+def publish_eligibility(policy, task_id, *, board, read_issue=None, update_issue=None,
+                        normalize_source=None, runtime_factory=None):
     """Spend one authenticated scope approval, one label write, same blocked row.
 
     An acknowledged or uncertain write is NEVER automatically replayed. Failure
     retains a durable halted record; no worker, worktree or admission is created.
     """
+    callbacks = (read_issue, update_issue, normalize_source)
+    if all(callback is None for callback in callbacks):
+        from types import SimpleNamespace
+        home = Path(policy['installation']['profiles']['director']['home'])
+        return _publish_with_transport(policy, home, SimpleNamespace(board=board, task=task_id),
+                                       runtime_factory=runtime_factory)
+    require(all(callable(callback) for callback in callbacks), 'eligibility_transport_invalid')
     from plugins.fleet_lifecycle.controller import Plan
     from hermes_cli import kanban_db as kb
     root, key = _identity(policy, board, task_id)
@@ -278,7 +293,7 @@ def publish_eligibility(policy, task_id, *, board, read_issue, update_issue,
             raise Halt('eligibility_publication_stopped') from exc
 
 
-def _publish_with_transport(policy, home, args):
+def _publish_with_transport(policy, home, args, *, runtime_factory=None):
     from tools.mcp_tool_discovery import discover_mcp_tools
     from tools.mcp_tool_lifecycle import shutdown_mcp_servers
     from plugins.fleet_lifecycle import brief
@@ -296,6 +311,7 @@ def _publish_with_transport(policy, home, args):
         discover_mcp_tools(allowed_mcp_names=['linear'])
         return publish_eligibility(
             policy, args.task, board=args.board,
+            **({'runtime_factory': runtime_factory} if runtime_factory is not None else {}),
             read_issue=lambda identifier: brief._linear_call('get_issue', {
                 'id': identifier, 'includeRelations': True,
                 'includeCustomerNeeds': False, 'includeReleases': False}),

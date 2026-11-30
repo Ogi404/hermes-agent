@@ -29,7 +29,8 @@ def project_policy(policy, slug, *, board):
     names = []
     for project in projects:
         require(isinstance(project, dict), 'invalid_plan')
-        fields({k: v for k, v in project.items() if k != 'source_repository'}, PROJECT_FIELDS)
+        fields({k: v for k, v in project.items()
+                if k not in {'source_repository', 'verification_profiles', 'source_execution', 'release'}}, PROJECT_FIELDS)
         if 'source_repository' in project:
             token(project['source_repository'], r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', 180)
         token(project['slug'], r'[a-z0-9][a-z0-9_-]{0,79}')
@@ -42,7 +43,19 @@ def project_policy(policy, slug, *, board):
     require(len(names) == len(set(names)), 'invalid_plan')
     matches = [p for p in projects if p['slug'] == slug and p['board'] == board]
     require(len(matches) == 1, 'identity_drift')
-    return matches[0]
+    # Optional capabilities belong to the selected project. Invalid capability
+    # data elsewhere cannot prevent another project's otherwise valid intake.
+    project = matches[0]
+    if 'source_execution' in project:
+        from plugins.fleet_lifecycle.flow_execution import validate_recipe
+        validate_recipe(project['source_execution'])
+    if 'release' in project:
+        from plugins.fleet_lifecycle.publication import validate_recipe
+        validate_recipe(project['release'])
+    if 'verification_profiles' in project:
+        from plugins.fleet_lifecycle.capabilities import validate_profiles
+        validate_profiles(project['verification_profiles'])
+    return project
 
 
 def task_plan(policy, row, proposal, gate_task_id, *, board):
@@ -100,8 +113,14 @@ def _task_plan(policy, row, proposal, gate_task_id, *, board, planning=False):
                 candidate_paths=copy.deepcopy(paths), test_files=copy.deepcopy(proposal['test_files']),
                 context=copy.deepcopy(proposal['context']),
                 changes=[{'path':p, 'base_sha256':None} for p in paths])
-    if project['verification'] is not None:
-        plan['verification'] = copy.deepcopy(project['verification'])
+    verification = project['verification']
+    if 'verification_profile' in proposal:
+        from plugins.fleet_lifecycle.capabilities import select_profile
+        verification = select_profile(project, proposal['verification_profile'])
+        require(bool(proposal['test_files']), 'verification_tests_required')
+        plan['verification_profile'] = proposal['verification_profile']
+    if verification is not None:
+        plan['verification'] = copy.deepcopy(verification)
     from plugins.fleet_lifecycle.planning import bind_preview
     bind_preview(plan, proposal)
     Plan.validate(plan)

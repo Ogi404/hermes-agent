@@ -5,14 +5,16 @@ import copy
 from pathlib import Path
 
 from plugins.fleet_lifecycle.controller import (
-    Halt, Plan, absolute, canonical, digest, fields, read_regular, require, sha, strict_json,
+    Halt, Plan, absolute, canonical, digest, fields, read_regular, require, sha, strict_json, token,
 )
 
 
 def proposal_scope(proposal):
     require(isinstance(proposal, dict), 'invalid_plan')
-    fields({k: v for k, v in proposal.items() if k != 'preview'},
+    fields({k: v for k, v in proposal.items() if k not in {'preview', 'verification_profile'}},
            'candidate_paths test_files context')
+    if 'verification_profile' in proposal:
+        token(proposal['verification_profile'], r'[a-z][a-z0-9_-]{0,63}')
     if 'preview' in proposal:
         fields(proposal['preview'], 'baseline baseline_sha256 expected_background_rgb')
         absolute(proposal['preview']['baseline'])
@@ -51,6 +53,8 @@ def prepare_plan(template, proposal, git):
     require(template.digest == digest(canonical(template.data)), "invalid_plan")
     require(template.data["schema"] == 2 and "brief_sha256" in template.data, "invalid_plan")
     proposal_scope(proposal)
+    require(proposal.get('verification_profile') == template.data.get('verification_profile'),
+            'verification_profile_changed')
     prepared = copy.deepcopy(template.data)
     for key in ("candidate_paths", "test_files", "context"):
         prepared[key] = copy.deepcopy(proposal[key])
