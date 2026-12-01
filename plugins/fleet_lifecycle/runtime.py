@@ -279,6 +279,32 @@ class Git:
         return {"manifest": manifest, "manifest_hash": digest(canonical(manifest)),
                 "diff": base64.b64encode(diff).decode(), "diff_hash": digest(diff)}
 
+    def committed(self, p, snapshot):
+        """Recognize one exact committed child of the frozen base, read-only."""
+        head = self.call('rev-parse', 'HEAD').decode().strip(); sha(head, 40)
+        require(head != p['base'], 'controller_effect_unconfirmed')
+        self.guard(p['branch'], head); self.clean()
+        require(self.call('rev-list', '--parents', '-n', '1', head).decode().strip() == head+' '+p['base'])
+        c = p['commit']
+        require(self.call('show', '-s', '--format=%B', head).decode().strip() == c['message'])
+        identity = self.call('show', '-s', '--format=%an%x00%ae%x00%cn%x00%ce', head).decode().rstrip('\n').split('\0')
+        require(identity == [c['name'], c['email'], c['name'], c['email']])
+        manifest = snapshot['manifest']
+        paths = sorted(item['path'] for item in manifest)
+        require(paths == sorted(p['candidate_paths']) and len(paths) == len(set(paths)))
+        require(digest(canonical(manifest)) == snapshot['manifest_hash'])
+        changed = self.call('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', head)
+        require(sorted(x.decode() for x in changed.split(b'\0') if x) == paths)
+        for item in manifest:
+            raw = base64.b64decode(item['bytes'], validate=True)
+            require(item['mode'] == '100644' and digest(raw) == item['sha256'])
+            require(self.call('ls-tree', head, '--', item['path']).startswith(b'100644 blob '))
+            require(self.call('show', head+':'+item['path']) == raw)
+            path = self.workspace/item['path']
+            require(path.lstat().st_mode & 0o777 == 0o644 and read_regular(path) == raw)
+        self.guard(p['branch'], head); self.clean()
+        return head
+
     def commit(self, p, snapshot):
         require(self.capture(p) == snapshot)
         paths = [m["path"] for m in snapshot["manifest"]]
@@ -575,6 +601,10 @@ class ProjectExecVerifier:
         require(runner.is_absolute() and not runner.is_symlink(), "verification_failed")
         require(digest(read_regular(runner, 1024 * 1024)) == spec["runner_sha256"], "verification_failed")
         preview = spec.get("preview")
+        browser_tests = spec.get('browser_tests')
+        if browser_tests is not None:
+            from plugins.fleet_lifecycle.project_browser import preflight as browser_preflight
+            browser_preflight(rt, browser_tests)
         if preview is not None:
             from plugins.fleet_lifecycle.project_visual import preflight
             preflight(rt, preview)
@@ -584,6 +614,11 @@ class ProjectExecVerifier:
                          cwd="/", env=rt.env, seconds=15)
         require(inspection.returncode == 0 and inspection.stdout.decode().strip() == spec["image"],
                 "verification_failed")
+        if browser_tests is not None:
+            check = run([rt.docker, 'image', 'inspect', '--format={{.Id}}', browser_tests['image']],
+                        cwd='/', env=rt.env, seconds=15)
+            require(check.returncode == 0 and check.stdout.decode().strip() == browser_tests['image'],
+                    'browser_identity_changed')
         if preview is not None:
             check = run([rt.docker, "image", "inspect", "--format={{.Id}}", preview["image"]],
                         cwd="/", env=rt.env, seconds=15)
@@ -595,7 +630,7 @@ class ProjectExecVerifier:
         argv = [str(runner), "--worktree", p["workspace"]]
         for command in spec["commands"]:
             argv += ["--verify", command]
-        if preview is not None:
+        if preview is not None or browser_tests is not None:
             argv.append("--keep-run-dir")
         import time
         started = time.monotonic()
@@ -613,6 +648,13 @@ class ProjectExecVerifier:
             remaining = int(p["resources"]["seconds"] - (time.monotonic() - started))
             require(remaining > 0, "preview_time_budget_exhausted")
             visual = consume(rt, preview, evidence, result.stdout, run, seconds=min(remaining, 300))
+        browser_result = None
+        if browser_tests is not None:
+            from plugins.fleet_lifecycle.project_browser import consume as consume_browser
+            remaining = int(p['resources']['seconds'] - (time.monotonic() - started))
+            require(remaining > 0, 'browser_time_budget_exhausted')
+            browser_result = consume_browser(rt, browser_tests, evidence, result.stdout, run,
+                                             seconds=min(remaining, 300))
         require(rt.git.capture(p) == before, "verification_failed")
         receipt = {
             "action": action, "lane": "fleet_project_exec", "manifest_hash": before["manifest_hash"],
@@ -623,6 +665,9 @@ class ProjectExecVerifier:
             "stdout_hash": digest(result.stdout), "stderr_hash": digest(result.stderr),
             "resources": p["resources"], "cleanup": "runner_owned_containers_worktree_quiescent",
         }
+        if browser_result is not None:
+            receipt['browser_tests'] = browser_result
+            receipt['build_artifacts'] = 'preserved_for_browser_test_evidence'
         if visual is not None:
             receipt["visual"] = visual
             receipt["build_artifacts"] = "preserved_for_preview_evidence"
@@ -814,8 +859,20 @@ class Runtime:
         # the outer JSON escaping and fixed native tool-policy/instruction text.
         require(2 * len(canonical(envelope)) + 16384 < 1024 * 1024, "review_failed")
 
+    def recover_action(self, phase, state, native):
+        """Observe definite local effects only; never invoke an action again."""
+        if phase == 'commit':
+            require(state['precommit_review']['verdict'] == 'APPROVE' and state['verification'])
+            return self.git.committed(self.p, state['snapshot'])
+        require(phase == 'request_push' and state['exact_review']['verdict'] == 'APPROVE')
+        self.unchanged(state)
+        return native.push_receipt(state)
+
     def action(self, phase, state, native):
         if phase == "verify":
+            if verification_lane(self.p) == "python_project":
+                from plugins.fleet_lifecycle.project_python import PythonProjectVerifier
+                return PythonProjectVerifier(self).verify(state)
             if verification_lane(self.p) == "fleet_project_exec":
                 return ProjectExecVerifier(self).verify(state)
             return DockerVerifier(self).verify(state)

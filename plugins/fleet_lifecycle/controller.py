@@ -87,6 +87,16 @@ def absolute(value):
     require(str(Path(value)) == value and ".." not in Path(value).parts, "invalid_plan")
 
 
+def deployment_asset(plan, value):
+    absolute(value)
+    # Read-only capability probes have no task workspace. Plan.validate requires
+    # that field before lane dispatch, so admission cannot use this exemption.
+    if "workspace" not in plan:
+        return
+    absolute(plan["workspace"])
+    require(not Path(value).is_relative_to(plan["workspace"]), "invalid_plan")
+
+
 def relative(value):
     token(value, r"[A-Za-z0-9_][A-Za-z0-9_./-]*", 240)
     parts = PurePosixPath(value).parts
@@ -104,10 +114,14 @@ def verification_lane(p):
     if spec is None:
         return "python_testenv"
     require(p.get("schema", 1) == 2 and p["mutation"] is None, "invalid_plan")
-    fields({k: v for k, v in spec.items() if k != "preview"},
+    if spec.get("lane") == "python_project":
+        from plugins.fleet_lifecycle.project_python import validate_contract
+        validate_contract(spec)
+        return "python_project"
+    fields({k: v for k, v in spec.items() if k not in {"preview", "browser_tests"}},
            "lane runner runner_sha256 image commands manifest_files registry_host networked_phase")
     require(spec["lane"] == "fleet_project_exec", "invalid_plan")
-    absolute(spec["runner"])
+    deployment_asset(p, spec["runner"])
     sha(spec["runner_sha256"])
     token(spec["image"], r"sha256:[0-9a-f]{64}", 71)
     require(isinstance(spec["commands"], list) and 1 <= len(spec["commands"]) <= 6, "invalid_plan")
@@ -121,8 +135,12 @@ def verification_lane(p):
     require({"package.json", "package-lock.json"} <= set(spec["manifest_files"]), "invalid_plan")
     token(spec["registry_host"], r"[A-Za-z0-9][A-Za-z0-9.-]{1,80}")
     require(spec["networked_phase"] == "dependency-acquisition", "invalid_plan")
+    require(not ('preview' in spec and 'browser_tests' in spec), 'invalid_plan')
     if "preview" in spec:
         preview_contract(p, spec["preview"])
+    if 'browser_tests' in spec:
+        from plugins.fleet_lifecycle.project_browser import validate_contract
+        validate_contract(p, spec['browser_tests'])
     return "fleet_project_exec"
 
 
@@ -133,7 +151,7 @@ def preview_contract(plan, spec):
             and isinstance(plan["candidate_paths"], list)
             and "src/app/page.tsx" in plan["candidate_paths"], "invalid_plan")
     for key in ("runner", "script", "build_root", "baseline"):
-        absolute(spec[key])
+        deployment_asset(plan, spec[key])
     for key in ("runner_sha256", "script_sha256", "baseline_sha256"):
         sha(spec[key])
     token(spec["image"], r"sha256:[0-9a-f]{64}", 71)
@@ -252,8 +270,14 @@ class Plan:
         if "brief_sha256" in p:
             require(p["schema"] == 2, "invalid_plan")
             sha(p["brief_sha256"])
-        fields({key: value for key, value in p.items() if key not in {"verification", "brief_sha256"}},
-               keys + (" changes" if p["schema"] == 2 else ""))
+        if "verification_profile" in p:
+            require(p["schema"] == 2, "invalid_plan")
+            token(p["verification_profile"], r"[a-z][a-z0-9_-]{0,63}")
+        fields({key: value for key, value in p.items()
+                if key not in {"verification", "brief_sha256", "verification_profile"}},
+                keys + (" changes" if p["schema"] == 2 else ""))
+        if "verification_profile" in p:
+            require(bool(p["test_files"]), "verification_tests_required")
         lane = verification_lane(p)
         for key in ("database", "workspace", "core", "state_root"):
             absolute(p[key])
@@ -504,12 +528,18 @@ class Native:
                 "Read this untruncated body in kanban_show's comments field; worker_context may abbreviate it.\n"
                 "Plan hash: " + self.plan.digest + "\n```json\n" + canonical(self.p).decode() + "\n```")
 
-    def admit(self, runtime):
+    def admit(self, runtime, *, recover_state=None):
         from hermes_cli import kanban_db as kb
         with self.connect(True) as conn, kb.write_txn(conn):
-            row = self.task(conn)
             request_id = self.approval(conn, self.plan)
             require(request_id == self.authorization_id, "approval_invalid")
+            if recover_state is not None:
+                event = self.admission_receipt(conn, recover_state)
+                if event is not None:
+                    return event
+            row = self.task(conn)
+            if recover_state is not None:
+                require(self.frozen(row) == recover_state['frozen'], 'admission_recovery_changed')
             for event in conn.execute("SELECT payload FROM task_events WHERE kind='fleet_controller_admitted'"):
                 require(strict_json(event["payload"]).get("request_event_id") != request_id, "approval_invalid")
             runtime.admission_snapshot()
@@ -526,6 +556,43 @@ class Native:
                 "source_sha": self.p["source_sha"], "contract_hash": self.p["contract_hash"],
                 "plan_context_comment_id": context_id, "plan_context_sha256": digest(context.encode())})
             return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    def admission_receipt(self, conn, state):
+        """Observe exact committed admission metadata under the owning private intent."""
+        require(state['stage'] == 'admit' and state['intent'] == 'admit'
+                and state['authorization_event'] == self.authorization_id,
+                'admission_recovery_changed')
+        prior = conn.execute('SELECT id,task_id,payload FROM task_events WHERE kind=? AND '
+                             '(task_id=? OR json_extract(payload,\'$.request_event_id\')=?)',
+                             ('fleet_controller_admitted', self.p['task_id'], self.authorization_id)).fetchall()
+        if not prior:
+            return None
+        require(len(prior) == 1 and prior[0]['task_id'] == self.p['task_id'], 'admission_recovery_changed')
+        row = self.task(conn, True)
+        require(self.frozen(row) == state['frozen'] and row['status'] in {'blocked', 'triage'}
+                and all(row[key] is None for key in ('claim_lock', 'current_run_id', 'worker_pid')),
+                'admission_recovery_changed')
+        self.no_workers(conn)
+        payload = strict_json(prior[0]['payload'])
+        fields(payload, 'plan_hash request_event_id run_floor frozen source_sha contract_hash '
+                        'plan_context_comment_id plan_context_sha256')
+        floor = conn.execute('SELECT COALESCE(MAX(id),0) FROM task_runs WHERE task_id=?',
+                             (self.p['task_id'],)).fetchone()[0]
+        require(type(payload['run_floor']) is int and payload['run_floor'] == floor
+                and type(payload['plan_context_comment_id']) is int and payload['plan_context_comment_id'] > 0,
+                'admission_recovery_changed')
+        context = self.source_context()
+        expected = {'plan_hash': self.plan.digest, 'request_event_id': self.authorization_id,
+                    'run_floor': floor, 'frozen': state['frozen'], 'source_sha': self.p['source_sha'],
+                    'contract_hash': self.p['contract_hash'],
+                    'plan_context_comment_id': payload['plan_context_comment_id'],
+                    'plan_context_sha256': digest(context.encode())}
+        comment = conn.execute('SELECT task_id,author,body FROM task_comments WHERE id=?',
+                               (payload['plan_context_comment_id'],)).fetchone()
+        require(payload == expected and comment is not None and comment['task_id'] == self.p['task_id']
+                and comment['author'] == 'trusted-controller' and comment['body'] == context.strip(),
+                'admission_recovery_changed')
+        return prior[0]['id']
 
     def handoff(self, state):
         with self.connect() as conn:
@@ -580,6 +647,27 @@ class Native:
         with self.connect(True) as conn:
             return self.emit_on(conn, *event, run_id=(state.get("handoff") or {}).get("run_id"),
                                 exact=state.get("head"))
+
+    def push_receipt(self, state):
+        """Read an exact existing request; never create or supersede a gate."""
+        from hermes_cli.kanban_human_gate import latest_gate
+        self.stable(state)
+        proof = digest(canonical(state['verification']))
+        tests = 'fleet-plan={} receipts={} contract={}'.format(self.plan.digest, proof, self.p['contract_hash'])
+        expected = {'stage':'push', 'sha':state['head'], 'pr_url':'', 'tests':tests,
+                    'reviewer_verdict':'APPROVE', 'requested_by':self.p['profiles']['director']['name']}
+        with self.connect() as conn:
+            gate = latest_gate(conn, self.p['task_id'], 'push')
+            require(gate is not None, 'controller_effect_unconfirmed')
+            matches = []
+            for row in conn.execute('SELECT id,payload FROM task_events WHERE task_id=? AND kind=?',
+                                    (self.p['task_id'], 'gate_requested')):
+                payload = strict_json(row['payload'])
+                if payload.get('stage') == 'push' and payload.get('tests') == tests:
+                    matches.append(row['id'])
+        observed = dict(gate['request']); observed.pop('supersedes_request_event_id', None)
+        require(matches == [gate['request_event_id']] and observed == expected)
+        return gate['request_event_id']
 
     def request_push(self, state):
         from hermes_cli.kanban_human_gate import request_gate
@@ -652,10 +740,47 @@ class Controller:
                 state.update(stage="waiting_source", intent=None)
                 ledger.save(self.plan.digest, state)
                 return state
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, Halt) and exc.code == 'interrupted_action':
+                    raise
                 return self.halt(ledger, state, "admit", "admission_failed")
 
     def _recover(self, ledger, state):
+        if (state.get('stage') == 'admit' and state.get('intent') == 'admit'
+                and type(state.get('authorization_event')) is int and isinstance(state.get('frozen'), str)):
+            try:
+                self.runtime.identity()
+                board = self.plan.data.get('database', 'unit-fixture')
+                auth = ledger.conn.execute('SELECT event FROM authorizations WHERE board=? AND plan=?',
+                                           (board, self.plan.digest)).fetchone()
+                require(auth is not None and auth[0] == state['authorization_event'], 'approval_invalid')
+                self.native.authorization_id = state['authorization_event']
+                event = self.native.admit(self.runtime, recover_state=state)
+                state.update(stage='waiting_source', intent=None, admission_event=event)
+                ledger.save(self.plan.digest, state)
+            except Exception as exc:
+                if isinstance(exc, Halt) and exc.code == 'interrupted_action':
+                    raise
+                return self.halt(ledger, state, 'admit', FAILURE['admit'])
+        if state.get('intent') == state['stage'] and state['stage'] in NEXT:
+            phase = state['stage']
+            try:
+                self.runtime.identity()
+                self.native.stable(state)
+                observed = state.get('observed_action_result')
+                if observed is None:
+                    require(phase in {'commit', 'request_push'}, 'controller_effect_unconfirmed')
+                    observed = {'phase':phase, 'value':self.runtime.recover_action(phase, state, self.native)}
+                    state['observed_action_result'] = observed
+                    ledger.save(self.plan.digest, state)
+                fields(observed, 'phase value')
+                require(observed['phase'] == phase)
+                return self._finish(ledger, state, phase, observed['value'])
+            except Exception as exc:
+                if isinstance(exc, Halt) and exc.code == 'interrupted_action':
+                    raise
+                reason = 'identity_drift' if isinstance(exc, Halt) and exc.code == 'identity_drift' else 'interrupted_action'
+                return self.halt(ledger, state, phase, reason)
         if state.get("intent"):
             self.runtime.cleanup(state)
             return self.halt(ledger, state, state["intent"], "interrupted_action")
@@ -671,6 +796,26 @@ class Controller:
         self.flush(ledger, state)
         return state
 
+    def _finish(self, ledger, state, phase, result):
+        self.runtime.identity()
+        self.native.stable(state)
+        self.runtime.unchanged(state, result if phase == "commit" else None)
+        if phase == "verify":
+            state["verification"] = result
+        elif phase == "commit":
+            state["head"] = result
+        elif phase == "request_push":
+            state["gate_event"] = result
+        else:
+            state[phase] = result
+        state.update(stage=NEXT[phase], intent=None)
+        state.pop('observed_action_result', None)
+        if phase in PROGRESS:
+            state["outbox"].append(["fleet_controller_progress", phase, PROGRESS[phase]])
+        ledger.save(self.plan.digest, state)
+        self.flush(ledger, state)
+        return state
+
     def tick(self):
         self.runtime.principal()
         with Ledger(self.plan.data["state_root"]) as ledger:
@@ -678,7 +823,10 @@ class Controller:
                 return {"stage": "overlap"}
             state = ledger.load(self.plan.digest)
             require(state is not None, "not_admitted")
+            recovering_phase = state.get('intent') == state['stage'] and state['stage'] in NEXT
             self._recover(ledger, state)
+            if recovering_phase:
+                return state
             phase = state["stage"]
             if phase in {"halted", "awaiting_push"}:
                 return state
@@ -705,37 +853,33 @@ class Controller:
                 ledger.save(self.plan.digest, state)
                 self.runtime.persist = lambda: ledger.save(self.plan.digest, state)
                 result = self.runtime.action(phase, state, self.native)
-                self.runtime.identity()
-                self.native.stable(state)
-                self.runtime.unchanged(state, result if phase == "commit" else None)
-                if phase == "verify":
-                    state["verification"] = result
-                elif phase == "commit":
-                    state["head"] = result
-                elif phase == "request_push":
-                    state["gate_event"] = result
-                else:
-                    state[phase] = result
-                state.update(stage=NEXT[phase], intent=None)
-                if phase in PROGRESS:
-                    state["outbox"].append(["fleet_controller_progress", phase, PROGRESS[phase]])
+                state['observed_action_result'] = {'phase':phase, 'value':result}
                 ledger.save(self.plan.digest, state)
-                self.flush(ledger, state)
-                return state
+                return self._finish(ledger, state, phase, result)
             except Exception as exc:
+                if isinstance(exc, Halt) and exc.code == 'interrupted_action':
+                    raise
                 reason = exc.code if isinstance(exc, Halt) and exc.code in {"identity_drift", "review_rejected"} else FAILURE[phase]
                 return self.halt(ledger, state, phase, reason)
 
 
 def setup_cli(parser):
     actions = parser.add_subparsers(dest="action", required=True)
+    capabilities = actions.add_parser("capabilities")
+    capabilities.add_argument("--project", required=True)
+    capabilities.add_argument("--board", required=True)
+    flow_tick = actions.add_parser("flow-tick")
+    flow_tick.add_argument("--board", required=True)
+    flow_tick.add_argument("--task", required=True)
+    flow_worker = actions.add_parser("flow-worker")
+    flow_worker.add_argument("--max-steps", type=int, choices=range(1, 9), default=4)
     for action in ("capture-brief", "reconcile-brief", "project-brief"):
         brief = actions.add_parser(action)
         brief.add_argument("--project", required=True)
         brief.add_argument("--message-ts", required=True)
         if action == "reconcile-brief":
             brief.add_argument("--issue", required=True)
-    for action in ("stage-task", "plan-held-task"):
+    for action in ("stage-task", "plan-held-task", "start-flow"):
         stage = actions.add_parser(action)
         stage.add_argument("--board", required=True)
         stage.add_argument("--task", required=True)
@@ -759,6 +903,18 @@ def command(args):
         raise Halt("interrupted_action")
     signal.signal(signal.SIGTERM, interrupted)
     try:
+        if args.action == "capabilities":
+            from plugins.fleet_lifecycle.capabilities import capabilities_command
+            return capabilities_command(args)
+        if args.action == "start-flow":
+            from plugins.fleet_lifecycle.flow import start_command
+            return start_command(args)
+        if args.action == "flow-tick":
+            from plugins.fleet_lifecycle.flow import tick_command
+            return tick_command(args)
+        if args.action == "flow-worker":
+            from plugins.fleet_lifecycle.flow_worker import worker_command
+            return worker_command(args)
         if args.action in ("prepare-eligibility", "publish-eligibility"):
             from plugins.fleet_lifecycle.eligibility import eligibility_command
             return eligibility_command(args)
