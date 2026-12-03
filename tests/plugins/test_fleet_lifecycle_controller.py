@@ -274,7 +274,7 @@ def native_lifecycle(fleet_home, tmp_path):
     """Real registered schema-2 board/kernel/gates; explicit fake external effects."""
     from plugins.fleet_lifecycle.controller import Controller, Native, Plan, canonical, Halt
     from hermes_cli import kanban_db_notify as notify
-    home, project_id = fleet_home
+    _home, project_id = fleet_home
     data = plan_data(tmp_path)
     data["project_id"] = project_id
     scope = "fleet-lifecycle-test-only-v1 " + canonical({key: data[key] for key in
@@ -673,7 +673,7 @@ def test_embedded_helper_fails_closed_before_completion(embedded_native_helper, 
     with pytest.raises(SystemExit) as error:
         fixture.invoke()
     assert error.value.code == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "review_failed"}
+    assert json.loads(capsys.readouterr().out) == {'error': 'review_failed', 'failure': {'type': 'Halt', 'reason': 'review_failed' if failure in {'timeout', 'policy', 'oversize'} else None}}
     assert not any(c[0] in {"ctor", "completion"} for c in fixture.calls)
 
 
@@ -700,7 +700,7 @@ def test_embedded_helper_closes_rejected_constructor_without_completion(embedded
     fixture = embedded_native_helper
     fixture.facade.configuration_error = "unit-only unsupported configuration"
     with pytest.raises(SystemExit): fixture.invoke()
-    assert json.loads(capsys.readouterr().out) == {"error": "review_failed"}
+    assert json.loads(capsys.readouterr().out) == {'error': 'review_failed', 'failure': {'type': 'Halt', 'reason': None}}
     assert [c[0] for c in fixture.calls] == ["policy", "prompt", "ctor", "close"]
 
 
@@ -717,7 +717,7 @@ def test_embedded_helper_closes_on_invalid_response(embedded_native_helper, fail
     if failure == "tools": response.choices[0].message.tool_calls = ["forbidden unit tool"]
     if failure == "completion": fixture.facade.response = None
     with pytest.raises(SystemExit): fixture.invoke()
-    assert json.loads(capsys.readouterr().out) == {"error": "review_failed"}
+    assert json.loads(capsys.readouterr().out) == {'error': 'review_failed', 'failure': {'type': 'AttributeError' if failure == 'completion' else 'Halt', 'reason': 'review_failed' if failure in {'binding', 'findings'} else None}}
     assert [c[0] for c in fixture.calls][-3:] == ["ctor", "completion", "close"]
 
 
@@ -1159,7 +1159,7 @@ def test_embedded_reviewer_large_native_binary_identity(embedded_native_helper, 
         with pytest.raises(SystemExit) as exc:
             case.invoke()
         assert exc.value.code == 1
-        assert json.loads(capsys.readouterr().out) == {"error": "review_failed"}
+        assert json.loads(capsys.readouterr().out) == {'error': 'review_failed', 'failure': {'type': 'Halt', 'reason': None}}
         assert not any(c[0] in {"ctor", "completion"} for c in case.calls)
         if failure in {"oversize", "client_oversize"}:
             assert not reads

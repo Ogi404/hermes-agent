@@ -172,8 +172,9 @@ try:
     require(usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"])
     verdict=validate_verdict(strict_json(response.choices[0].message.content),envelope["binding"])
     print(canonical({"verdict":verdict,"usage":usage}).decode())
-except Exception:
-    print("{\"error\":\"review_failed\"}")
+except Exception as exc:
+    from plugins.fleet_lifecycle.review_failure import failure_metadata
+    print(canonical({"error":"review_failed","failure":failure_metadata(exc)}).decode())
     raise SystemExit(1)
 finally:
     if client is not None: client.close()
@@ -229,7 +230,9 @@ class Reviewer:
         finally:
             stop_owned_unit(rt, resource)
             rt.release(state, resource)
-        require(result.returncode == 0, "review_failed")
+        if result.returncode != 0:
+            from plugins.fleet_lifecycle.review_failure import review_failure_from_output
+            raise review_failure_from_output(result.stdout)
         response = strict_json(result.stdout)
         fields(response, "verdict usage")
         verdict = validate_verdict(response["verdict"], envelope["binding"])

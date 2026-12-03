@@ -64,7 +64,7 @@ def start_flow(policy, task_id, proposal, *, board, runtime_factory=None):
             require(prior['binding'] == binding and prior['source'] == source, 'flow_identity_changed')
             require(prior['stage'] == 'scope_review' and prior['intent'] is None, 'flow_already_started')
             return public_state(prior)
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now = datetime.datetime.now(datetime.UTC).isoformat()
         state = {'schema': 1, 'flow_key': key, 'board': board, 'task_id': task_id,
                  'stage': 'scope_review', 'intent': None, 'binding': binding, 'source': source,
                  'proposal': proposal, 'held_scope': held_scope,
@@ -118,6 +118,8 @@ def scope_envelope(state, runtime, *, phase='held_scope_review'):
         require(state['execution_package_hash'] == digest(canonical(state['execution_package'])), 'flow_identity_changed')
         envelope['binding']['diff_hash'] = state['execution_package_hash']
         envelope['candidate']['execution_package'] = state['execution_package']
+        from plugins.fleet_lifecycle.review_context import execution_review_evidence
+        envelope['review_evidence'] = execution_review_evidence(envelope, state, runtime)
     require(len(canonical(envelope)) <= 192 * 1024, 'review_failed')
     return envelope
 
@@ -153,7 +155,7 @@ def _scope_review(ledger, state, runtime, reviewer_factory, *, phase='held_scope
     }[phase]
     state.update({review_key: response})
     state.update(stage=next_stage, intent=None,
-                 last_progress_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                 last_progress_at=datetime.datetime.now(datetime.UTC).isoformat())
     ledger.save(state['flow_key'], state)
     return public_state(state)
 
