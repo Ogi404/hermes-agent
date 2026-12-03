@@ -2917,7 +2917,7 @@ def _open_worker_log(task: Task, board: Optional[str]):
     log_path = log_dir / f"{task.id}.log"
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
-    return open(log_path, "ab")
+    return open(log_path, "ab", opener=lambda path, flags: os.open(path, flags, 0o600))
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
