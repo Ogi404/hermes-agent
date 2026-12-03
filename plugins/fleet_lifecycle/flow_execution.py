@@ -144,7 +144,7 @@ def prepare_execution(ledger, state, policy, runtime_factory):
     # mutation, authorization consumption, process dispatch or model call.
     state.update(stage='execution_scope_review', execution_package=package,
                  execution_package_hash=digest(canonical(package)), intent=None,
-                 last_progress_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                 last_progress_at=datetime.datetime.now(datetime.UTC).isoformat())
     ledger.save(state['flow_key'], state)
     return public_state(state)
 
@@ -170,11 +170,25 @@ def review_execution(ledger, state, policy, runtime_factory, reviewer_factory):
             and digest(canonical(package)) == state['execution_package_hash'], 'flow_identity_changed')
     try:
         return _scope_review(ledger, state, runtime, reviewer_factory, phase='execution_scope_review')
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- Terminal review boundary retains typed evidence without rendering private exception values.
+        from plugins.fleet_lifecycle.review_failure import record_review_failure, _safe_reason
         if not isinstance(exc, _FailureHalt):
-            logger.exception('review_execution failed')
+            logger.warning('execution scope review failed; retaining typed failure evidence')
+        try:
+            record_review_failure(policy, state, 'execution_scope_review', exc)
+        except Exception as evidence_exc:  # health: allow BLE001 -- Any evidence-sink failure must preserve the primary failure and halt the spent attempt.
+            # Evidence I/O must never leave a spent attempt eligible for replay.
+            # Preserve the primary failure and durably flag the unavailable sink.
+            state['review_failure_evidence'] = {
+                'status': 'unavailable', 'phase': 'execution_scope_review',
+                'failure_type': type(evidence_exc).__name__,
+            }
         if state['owned']:
             runtime.cleanup(state)
-        state.update(stage='halted', reason=exc.code if isinstance(exc, Halt) else 'flow_action_failed', intent=None)
+        if isinstance(exc, Halt):
+            reason = exc.code
+        else:
+            reason = 'review_cli_exit_failure' if _safe_reason(exc) == 'cli_exit_failure' else 'review_failed'
+        state.update(stage='halted', reason=reason, intent=None)
         ledger.save(state['flow_key'], state)
         return public_state(state)
