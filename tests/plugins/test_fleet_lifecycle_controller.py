@@ -583,6 +583,13 @@ def embedded_native_helper(tmp_path, monkeypatch, recording_native_facade):
         "from fleet_native_unit_double import RecordingFacade as FleetClaudeCLIClient\n"
         + "\n".join(key + " = " + repr(getattr(module, key)) for key in
                       ("_COMMAND", "_MODEL", "_BASE_URL", "_MAX_REQUEST", "_MAX_SECONDS")))
+    fake_source += ("\nfrom fleet_native_unit_double import RecordingFacade as _UnitRecordingFacade\nclass FleetClaudeCLIClient(_UnitRecordingFacade):\n"
+                    "    @staticmethod\n"
+                    "    def _communicate_bounded(process,payload,deadline):\n"
+                    "        output=bytearray()\n"
+                    "        raise AssertionError('unit facade must never run IPC')\n"
+                    "    def _run(self,arguments,payload,deadline):\n"
+                    "        raise AssertionError('unit facade must never run IPC')\n")
     Path(native["client"]).write_text(fake_source)
     native["client_sha256"] = digest(fake_source.encode())
     binding = {"phase": "precommit_review", "base": "a"*40, "head": "a"*40,
@@ -593,7 +600,7 @@ def embedded_native_helper(tmp_path, monkeypatch, recording_native_facade):
         choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[], content=json.dumps(verdict)))],
         usage=SimpleNamespace(prompt_tokens=2, completion_tokens=3, total_tokens=5))
     envelope = {"binding": binding, "unit_only_artifact": "untrusted unit source data"}
-    cwd = tmp_path / "review-cwd"; cwd.mkdir(); monkeypatch.chdir(cwd)
+    cwd = tmp_path / "review-cwd"; cwd.mkdir(mode=0o700); monkeypatch.chdir(cwd)
     monkeypatch.setenv("HERMES_HOME", str(home)); monkeypatch.setenv("HOME", str(owner))
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: home)
     monkeypatch.setattr(reviewer.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(owner)))

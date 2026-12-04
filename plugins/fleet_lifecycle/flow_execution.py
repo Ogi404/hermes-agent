@@ -171,18 +171,10 @@ def review_execution(ledger, state, policy, runtime_factory, reviewer_factory):
     try:
         return _scope_review(ledger, state, runtime, reviewer_factory, phase='execution_scope_review')
     except Exception as exc:  # health: allow BLE001 -- Terminal review boundary retains typed evidence without rendering private exception values.
-        from plugins.fleet_lifecycle.review_failure import record_review_failure, _safe_reason
+        from plugins.fleet_lifecycle.review_failure import retain_scope_failure, _safe_reason
         if not isinstance(exc, _FailureHalt):
             logger.warning('execution scope review failed; retaining typed failure evidence')
-        try:
-            record_review_failure(policy, state, 'execution_scope_review', exc)
-        except Exception as evidence_exc:  # health: allow BLE001 -- Any evidence-sink failure must preserve the primary failure and halt the spent attempt.
-            # Evidence I/O must never leave a spent attempt eligible for replay.
-            # Preserve the primary failure and durably flag the unavailable sink.
-            state['review_failure_evidence'] = {
-                'status': 'unavailable', 'phase': 'execution_scope_review',
-                'failure_type': type(evidence_exc).__name__,
-            }
+        retain_scope_failure(policy, state, 'execution_scope_review', exc)
         if state['owned']:
             runtime.cleanup(state)
         if isinstance(exc, Halt):

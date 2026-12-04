@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import os
 import pwd
@@ -13,6 +14,7 @@ from plugins.fleet_lifecycle.controller import (
     Halt, canonical, digest, fields, read_regular, require, strict_json,
 )
 
+from plugins.fleet_lifecycle.review_capture import write_private, retain_response, parent_failure, evidence_unavailable
 
 def profile_policy(p):
     from hermes_yaml import safe_load
@@ -119,11 +121,61 @@ def prepare_native_request(module, messages, *, model, command, timeout):
             "timeout": float(timeout)}
 
 
+def install_native_capture(client, module, verified_source, directory):
+    """Instrument only the verified facade's stdout boundary, not its validation.
+
+    The original method body executes unchanged inside try/finally. Capture runs
+    before its result/error escapes to result parsing. Authentication and stderr
+    are never retained. No subprocess, retry, account or provider is introduced.
+    """
+    tree = ast.parse(verified_source)
+    classes = [n for n in tree.body if isinstance(n, ast.ClassDef)
+               and n.name == 'FleetClaudeCLIClient']
+    require(len(classes) == 1, 'review_failed')
+    methods = [n for n in classes[0].body if isinstance(n, ast.FunctionDef)
+               and n.name == '_communicate_bounded']
+    require(len(methods) == 1, 'review_failed')
+    original = methods[0]
+    require([a.arg for a in original.args.args] == ['process', 'payload', 'deadline']
+            and len(original.decorator_list) == 1
+            and isinstance(original.decorator_list[0], ast.Name)
+            and original.decorator_list[0].id == 'staticmethod', 'review_failed')
+    first = original.body[0]
+    require(isinstance(first, ast.Assign) and len(first.targets) == 1
+            and isinstance(first.targets[0], ast.Name) and first.targets[0].id == 'output',
+            'review_failed')
+    modified = copy.deepcopy(original)
+    modified.decorator_list = []
+    final = ast.parse('__fleet_retain_native(bytes(output), process.returncode)').body
+    modified.body = [modified.body[0], ast.Try(body=modified.body[1:], handlers=[],
+                                            orelse=[], finalbody=final)]
+    restored = copy.deepcopy(modified)
+    restored.body = [restored.body[0], *restored.body[1].body]
+    restored.decorator_list = copy.deepcopy(original.decorator_list)
+    require(ast.dump(restored, include_attributes=False) == ast.dump(original, include_attributes=False),
+            'review_failed')
+    stage = None
+    def capture(raw, returncode):
+        if stage == 'completion':
+            retain_response(directory, 'native', raw, returncode)
+    namespace = dict(module.__dict__)
+    require('__fleet_retain_native' not in namespace, 'review_failed')
+    namespace['__fleet_retain_native'] = capture
+    compiled = ast.fix_missing_locations(ast.Module(body=[modified], type_ignores=[]))
+    exec(compile(compiled, module.__file__ if hasattr(module, '__file__') else '<native-capture>', 'exec'), namespace)
+    client._communicate_bounded = namespace['_communicate_bounded']
+    run = client._run
+    def captured_run(arguments, payload, deadline):
+        nonlocal stage
+        stage = 'completion' if list(arguments[:1]) == ['--print'] else None
+        return run(arguments, payload, deadline)
+    client._run = captured_run
+
 _HELPER = r"""
 import os, pathlib, pwd, signal, sys, types
 from hermes_constants import get_hermes_home
 from plugins.fleet_lifecycle.controller import canonical, digest, read_regular, require, sha256_regular, strict_json
-from plugins.fleet_lifecycle.reviewer import prepare_native_request, profile_policy, validate_verdict, review_instruction
+from plugins.fleet_lifecycle.reviewer import prepare_native_request, profile_policy, validate_verdict, review_instruction, install_native_capture
 client=None
 
 def stop(signum, frame):
@@ -164,6 +216,7 @@ try:
             base_url="cli://fleet-claude-code",api_key=None,timeout=request["timeout"],
             default_headers=None,max_retries=0)
     require(client._configuration_error is None)
+    install_native_capture(client,module,verified["client"],pathlib.Path.cwd())
     response=client.chat.completions.create(**request)
     require(response.model == native["model"] and len(response.choices) == 1)
     require(not response.choices[0].message.tool_calls)
@@ -186,14 +239,30 @@ class Reviewer:
         self.runtime = runtime
 
     def review(self, envelope, state):
-        from plugins.fleet_lifecycle.runtime import run
-        rt, p = self.runtime, self.runtime.p
+        p = self.runtime.p
         review_instruction(envelope)
-        profile_policy(p)
         # A fixed, controller-owned cwd and clean environment prevent project
         # memory/tool discovery; no source directory is the child working dir.
         directory = Path(p["state_root"]) / ("review-" + uuid.uuid4().hex)
         directory.mkdir(mode=0o700)
+        packet = canonical({"plan": p, "envelope": envelope})
+        require(len(packet) <= 1024 * 1024)
+        attempt = {"phase": envelope["binding"]["phase"], "binding": envelope["binding"],
+                   "request_hash": digest(packet), "raw_disclosed": False}
+        write_private(directory, "attempt.json", canonical(attempt))
+        try:
+            return self._review(envelope, state, directory, packet)
+        except Exception as exc:  # health: allow BLE001 -- Retain safe failure evidence for launcher, transport, helper and validation boundaries.
+            try:
+                parent_failure(directory, attempt["phase"], attempt["request_hash"], exc)
+            except Exception as evidence_exc:  # health: allow BLE001 -- Private disk failure retains primary metadata and a visible unavailable-sink marker.
+                raise evidence_unavailable(exc, evidence_exc, attempt["phase"]) from exc
+            raise
+
+    def _review(self, envelope, state, directory, packet):
+        from plugins.fleet_lifecycle.runtime import run
+        rt, p = self.runtime, self.runtime.p
+        profile_policy(p)
         env = {**rt.env, "HOME": pwd.getpwuid(os.getuid()).pw_dir,
                "HERMES_HOME": p["profiles"]["reviewer"]["home"],
                "PYTHONDONTWRITEBYTECODE": "1"}
@@ -206,8 +275,6 @@ class Reviewer:
         owning_argv = strict_json(resolved.stdout)
         require(digest(canonical(owning_argv)) == p["native"]["runtime_command_sha256"], "review_failed")
         argv = replace_dispatch(owning_argv, _HELPER)
-        packet = canonical({"plan": p, "envelope": envelope})
-        require(len(packet) <= 1024 * 1024)
         token = uuid.uuid4().hex
         resource = {"kind": "review_unit", "name": "hermes-fleet-review-" + rt.plan.digest[:16] + "-" + token + ".service",
                     "description": "hermes-fleet:" + rt.plan.digest + ":" + token}
@@ -227,6 +294,13 @@ class Reviewer:
         try:
             result = run(command, cwd=directory, env={**env, **unit_env}, seconds=p["resources"]["seconds"] + 45,
                          stdin=packet, limit=128*1024)
+            retain_response(directory, "helper", result.stdout, result.returncode, limit=128*1024)
+        except Exception as exc:  # health: allow BLE001 -- Capture the first dispatch failure before owned-unit cleanup can itself fail.
+            try:
+                parent_failure(directory, envelope["binding"]["phase"], digest(packet), exc)
+            except Exception as evidence_exc:  # health: allow BLE001 -- Keep the primary dispatch metadata when its evidence sink fails.
+                raise evidence_unavailable(exc, evidence_exc, envelope["binding"]["phase"]) from exc
+            raise
         finally:
             stop_owned_unit(rt, resource)
             rt.release(state, resource)
@@ -242,7 +316,7 @@ class Reviewer:
                 and usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"], "review_failed")
         receipt = {**response, "request_hash": digest(packet), "response_hash": digest(result.stdout)}
         # Only structured data and hashes, never raw stderr/auth output.
-        (directory / "receipt.json").write_bytes(canonical(receipt))
+        write_private(directory, "receipt.json", canonical(receipt))
         require(verdict["verdict"] == "APPROVE", "review_rejected")
         return {**verdict, "usage": usage, "receipt_hash": digest(canonical(receipt))}
 
