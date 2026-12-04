@@ -8,12 +8,14 @@ import re
 from plugins.fleet_lifecycle.controller import Halt, canonical, fields, read_regular, require, safe_path, strict_json
 
 
+SAFE_REASONS = frozenset(['cli_exit_failure', 'cli_process_failure', 'client_closed', 'duplicate_json_key', 'executable_unavailable', 'invalid_cli_result', 'invalid_cli_usage', 'invalid_executable', 'invalid_json', 'invalid_json_constant', 'invalid_message_tool_calls', 'invalid_messages', 'invalid_output_encoding', 'invalid_request_encoding', 'invalid_request_json', 'invalid_structured_output', 'invalid_timeout', 'invalid_tool_call', 'invalid_tool_choice', 'invalid_tool_message', 'invalid_tools', 'model_drift', 'nonobject_tool_arguments', 'nontext_message_content', 'output_limit_exceeded', 'pro_oauth_authentication_required', 'request_limit_exceeded', 'required_tool_missing', 'required_tool_unavailable', 'review_failed', 'review_rejected', 'timeout', 'unadvertised_or_invalid_tool_call', 'unsupported_model', 'unsupported_request_parameter'])
+
 def _safe_reason(exc):
     try:
         reason = exc.code if isinstance(exc, Halt) else getattr(exc, 'reason', None)
     except Exception:  # health: allow BLE001 -- An arbitrary exception reason property can fail; discard it without rendering private output.
         return None
-    allowed = {'cli_exit_failure', 'review_failed', 'review_rejected'}
+    allowed = SAFE_REASONS
     return reason if isinstance(reason, str) and reason in allowed else None
 
 
@@ -23,7 +25,7 @@ def _validated_failure(value):
             and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,63}', value['type']) is not None,
             'review_failed')
     require(value['reason'] is None or (isinstance(value['reason'], str)
-            and value['reason'] in {'cli_exit_failure', 'review_failed', 'review_rejected'}),
+            and value['reason'] in SAFE_REASONS),
             'review_failed')
     return dict(value)
 
@@ -74,3 +76,20 @@ def record_review_failure(policy, state, phase, exc):
     rows = read_regular(safe_path(path, private=True), 4 * 1024 * 1024).splitlines()
     require(json.loads(rows[-1]) == record, 'review_failure_record_invalid')
     return record
+
+
+def retain_scope_failure(policy, state, phase, exc):
+    """A failed evidence sink must not make a spent review eligible for replay."""
+    prior = getattr(exc, 'review_evidence_unavailable', None) if isinstance(exc, Halt) else None
+    if prior is not None:
+        fields(prior, 'status phase failure_type')
+        require(prior['status'] == 'unavailable' and prior['phase'] == phase, 'review_failed')
+        _validated_failure({'type': prior['failure_type'], 'reason': None})
+        state['review_failure_evidence'] = dict(prior)
+    try:
+        record_review_failure(policy, state, phase, exc)
+    except Exception as evidence_exc:  # health: allow BLE001 -- Preserve the primary error and terminal attempt when the private evidence sink fails.
+        state['review_failure_evidence'] = {
+            'status': 'unavailable', 'phase': phase,
+            'failure_type': type(evidence_exc).__name__,
+        }

@@ -59,7 +59,7 @@ def request_admission(ledger, state, plan):
                 and observed['request']['reviewer_verdict'] == 'APPROVE',
                 'flow_gate_changed')
     state.update(stage='awaiting_admission', intent=None, admission_request_event=event,
-                 last_progress_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                 last_progress_at=datetime.datetime.now(datetime.UTC).isoformat())
     ledger.save(state['flow_key'], state)
     return public_state(state)
 
@@ -126,7 +126,7 @@ def consume_admission(ledger, state, plan, runtime, observed):
     require(result['stage'] == 'waiting_source' and result['intent'] is None, 'flow_admission_failed')
     observed_registration = admission_registration(state, plan)
     state.update(stage='prepare_execution', intent=None, admission=observed_registration,
-                 last_progress_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                 last_progress_at=datetime.datetime.now(datetime.UTC).isoformat())
     ledger.save(state['flow_key'], state)
     return public_state(state)
 
@@ -147,9 +147,11 @@ def admission_step(ledger, state, policy, runtime_factory, reviewer_factory):
         return consume_admission(ledger, state, plan, runtime, observed)
     try:
         return _scope_review(ledger, state, runtime, reviewer_factory, phase='admission_scope_review')
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- Terminal review boundary converts the failure to typed metadata and never renders private exception values.
+        from plugins.fleet_lifecycle.review_failure import retain_scope_failure
+        retain_scope_failure(policy, state, 'admission_scope_review', exc)
         if not isinstance(exc, _FailureHalt):
-            logger.exception('admission_step failed')
+            logger.warning('scope review failed; retaining typed failure evidence')
         if state['owned']:
             runtime.cleanup(state)
         state.update(stage='halted', reason=exc.code if isinstance(exc, Halt) else 'flow_action_failed', intent=None)

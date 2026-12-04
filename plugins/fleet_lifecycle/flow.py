@@ -248,9 +248,11 @@ def tick_flow(policy, task_id, *, board, runtime_factory=None, reviewer_factory=
         runtime.git = Git(runtime.git_binary, project['repository'], runtime.env)
         try:
             return _scope_review(ledger, state, runtime, reviewer_factory)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- Terminal review boundary converts the failure to typed metadata and never renders private exception values.
+            from plugins.fleet_lifecycle.review_failure import retain_scope_failure
+            retain_scope_failure(policy, state, 'held_scope_review', exc)
             if not isinstance(exc, _FailureHalt):
-                logger.exception('tick_flow failed')
+                logger.warning('scope review failed; retaining typed failure evidence')
             if state['owned']:
                 runtime.cleanup(state)
             state.update(stage='halted', reason=exc.code if isinstance(exc, Halt) else 'flow_action_failed', intent=None)
