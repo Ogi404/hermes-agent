@@ -4,10 +4,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import re
 from pathlib import Path
 import stat
 
+from plugins.fleet_lifecycle.brief_description import verify_description
 from plugins.fleet_lifecycle.controller import (
     Halt, absolute, canonical, digest, fields, read_regular, require, safe_path,
     strict_json, token,
@@ -51,16 +51,10 @@ def _save(path, value):
         os.close(parent)
 
 
-def _verify(issue, payload):
+def _verify(issue, payload, call_linear=None):
     require(isinstance(issue, dict), 'brief_readback_invalid')
     require(issue.get('title') == payload['title'], 'brief_readback_invalid')
-    expected = payload['description']
-    if issue.get('description') != expected:
-        # Linear can remove source-trailing LF at the provenance boundary.
-        # Never normalize interior text, spaces, marker bytes or other fields.
-        footer = re.search(r'(\n\n<!-- fleet-brief-source:[0-9a-f]{64} -->)\Z', expected)
-        require(footer is not None and issue.get('description') == expected[:footer.start()].rstrip('\n') + footer.group(0),
-                'brief_readback_invalid')
+    verify_description(issue.get('description'), payload['description'], call_linear)
     require(issue.get('projectId') == payload['project'] and issue.get('teamId') == payload['team']
             and issue.get('status') == payload['state']
             and issue.get('statusType') == 'backlog' and issue.get('labels') == []
@@ -103,7 +97,7 @@ def _capture_locked(directory, source_hash, payload, call_linear, *, existing_is
         'id', 'uuid', 'title', 'description', 'projectId', 'teamId', 'status',
         'statusType', 'labels', 'assigneeId', 'delegateId', 'url',
     ]})
-    _verify(issue, payload)
+    _verify(issue, payload, call_linear)
     require(existing_issue_id is None or issue['id'] == existing_issue_id,
             'brief_reconciliation_id_mismatch')
     result = {'stage': 'source_captured_held', 'issue_id': issue['id'],
