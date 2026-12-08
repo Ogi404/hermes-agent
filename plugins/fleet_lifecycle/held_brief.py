@@ -49,7 +49,7 @@ def project_captured_brief(brief_policy, lifecycle_policy, slug, ts, read_messag
                                         'includeCustomerNeeds': False, 'includeReleases': False})
     except Exception:
         raise Halt('brief_source_read_failed') from None
-    brief._verify(issue, payload)
+    brief._verify(issue, payload, call_linear)
     require(issue['id'] == receipt['issue_id'] and issue['uuid'] == receipt['linear_id']
             and issue['url'] == receipt['url'], 'brief_readback_invalid')
     contract = normalize_source(copy.deepcopy(issue))
