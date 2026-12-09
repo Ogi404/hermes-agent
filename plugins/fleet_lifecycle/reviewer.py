@@ -94,7 +94,7 @@ def replace_dispatch(argv, helper):
     return result
 
 
-def prepare_native_request(module, messages, *, model, command, timeout):
+def prepare_native_request(module, messages, *, model, command, timeout, binding=None):
     """Pure preflight against the externally hash-bound native facade ABI; no IPC.
 
     The returned request retains the exact message list serialized by _prompt.
@@ -117,6 +117,9 @@ def prepare_native_request(module, messages, *, model, command, timeout):
     require(allowed == set() and required is False and isinstance(section, str), "review_failed")
     payload = module.FleetClaudeCLIClient._prompt(messages, section)
     require(isinstance(payload, bytes) and 0 < len(payload) <= module._MAX_REQUEST, "review_failed")
+    if binding is not None:
+        from plugins.fleet_lifecycle.review_schema import install_verdict_schema
+        install_verdict_schema(module, binding)
     return {"model": model, "messages": messages, "tools": [], "stream": False,
             "timeout": float(timeout)}
 
@@ -211,7 +214,8 @@ try:
     messages=[{"role":"system","content":instruction},
               {"role":"user","content":canonical(envelope).decode()}]
     request=prepare_native_request(module,messages,model=native["model"],
-            command=native["binary_entry"],timeout=p["resources"]["seconds"])
+            command=native["binary_entry"],timeout=p["resources"]["seconds"],
+            binding=envelope["binding"])
     client=module.FleetClaudeCLIClient(command=native["binary_entry"],args=(),
             base_url="cli://fleet-claude-code",api_key=None,timeout=request["timeout"],
             default_headers=None,max_retries=0)
