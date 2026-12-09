@@ -4,11 +4,13 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shlex
 from types import SimpleNamespace
 
 import pytest
 
 from plugins.fleet_lifecycle.controller import Halt, digest
+from plugins.fleet_lifecycle import runtime as runtime_module
 
 
 def module():
@@ -28,6 +30,10 @@ def fixture(tmp_path, monkeypatch):
     calls, gh_calls = [], []
     remote = {'branch': None, 'pr': None}
     class Git:
+        executable = '/fixture/git'
+        workspace = tmp_path
+        env = {'PATH': '/usr/bin:/bin', 'GIT_CONFIG_GLOBAL': '/dev/null',
+               'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
         def guard(self, branch, sha): assert (branch, sha) == (p['branch'], head)
         def clean(self): pass
         def call(self, *args):
@@ -65,12 +71,29 @@ def fixture(tmp_path, monkeypatch):
         elif a[0] == 'api': value = remote['pr']
         else: raise AssertionError(argv)
         return SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(), stderr=b'')
+    runtime = SimpleNamespace(git=Git())
+    def network_run(argv, **kwargs):
+        assert argv[0] == runtime.git.executable
+        args = argv[argv.index('-C') + 2:]
+        settings = kwargs['env']
+        assert settings['GIT_CONFIG_COUNT'] == '3'
+        assert settings['GIT_CONFIG_KEY_0'] == 'protocol.https.allow'
+        assert settings['GIT_CONFIG_VALUE_0'] == 'always'
+        assert settings['GIT_CONFIG_KEY_1'] == 'credential.helper'
+        assert settings['GIT_CONFIG_VALUE_1'] == ''
+        assert settings['GIT_CONFIG_KEY_2'] == 'credential.https://github.com.helper'
+        assert settings['GIT_CONFIG_VALUE_2'] == '!' + shlex.quote(recipe['gh_binary']) + ' auth git-credential'
+        assert settings['HOME'] == str(Path.home()) and settings['GH_PROMPT_DISABLED'] == '1'
+        assert settings['GIT_CONFIG_GLOBAL'] == '/dev/null'
+        assert not any('TOKEN' in key or 'API_KEY' in key for key in settings)
+        return SimpleNamespace(returncode=0, stdout=runtime.git.call(*args), stderr=b'')
+    monkeypatch.setattr(runtime_module, 'run', network_run)
     monkeypatch.setattr(module(), 'subprocess', SimpleNamespace(run=run))
-    return SimpleNamespace(data=p), SimpleNamespace(git=Git()), recipe, registered, remote, calls, gh_calls
+    return SimpleNamespace(data=p), runtime, recipe, registered, remote, calls, gh_calls
 
 
 def test_transport_pins_binary_exact_source_normal_push_and_verified_draft(tmp_path, monkeypatch):
-    plan, runtime, recipe, registered, remote, calls, gh_calls = fixture(tmp_path, monkeypatch)
+    plan, runtime, recipe, registered, _remote, calls, gh_calls = fixture(tmp_path, monkeypatch)
     owner = module().GitHubPublication(plan, runtime, recipe)
     assert owner.inspect_source(registered) == {'target': plan.data['base'], 'branch': None}
     assert owner.find_pr() is None
@@ -86,7 +109,7 @@ def test_transport_pins_binary_exact_source_normal_push_and_verified_draft(tmp_p
 
 
 def test_transport_preserves_uncertain_native_git_push_for_readback_reconciliation(tmp_path, monkeypatch):
-    plan, runtime, recipe, registered, remote, calls, gh_calls = fixture(tmp_path, monkeypatch)
+    plan, runtime, recipe, registered, _remote, calls, _gh_calls = fixture(tmp_path, monkeypatch)
     owner = module().GitHubPublication(plan, runtime, recipe)
     owner.inspect_source(registered)
     original = runtime.git.call
@@ -102,7 +125,7 @@ def test_transport_preserves_uncertain_native_git_push_for_readback_reconciliati
 
 
 def test_transport_rejects_changed_binary_before_any_gh_call(tmp_path, monkeypatch):
-    plan, runtime, recipe, registered, remote, calls, gh_calls = fixture(tmp_path, monkeypatch)
+    plan, runtime, recipe, _registered, _remote, calls, gh_calls = fixture(tmp_path, monkeypatch)
     recipe['gh_sha256'] = '0'*64
     with pytest.raises(Halt, match='publication_binary_changed'):
         module().GitHubPublication(plan, runtime, recipe)
@@ -110,7 +133,7 @@ def test_transport_rejects_changed_binary_before_any_gh_call(tmp_path, monkeypat
 
 
 def test_transport_rejects_wrong_pr_head_without_claiming_verification(tmp_path, monkeypatch):
-    plan, runtime, recipe, registered, remote, calls, gh_calls = fixture(tmp_path, monkeypatch)
+    plan, runtime, recipe, registered, remote, _calls, _gh_calls = fixture(tmp_path, monkeypatch)
     owner = module().GitHubPublication(plan, runtime, recipe)
     owner.inspect_source(registered)
     pr = owner.create_pr(registered['head'], 'Fixture body')
@@ -121,7 +144,7 @@ def test_transport_rejects_wrong_pr_head_without_claiming_verification(tmp_path,
 
 @pytest.mark.parametrize('effect',['push','ready'])
 def test_publication_transport_preserves_control_signal_after_effect(tmp_path,monkeypatch,effect):
-    plan,runtime,recipe,registered,remote,calls,gh_calls=fixture(tmp_path,monkeypatch)
+    plan,runtime,recipe,registered,_remote,calls,gh_calls=fixture(tmp_path,monkeypatch)
     owner=module().GitHubPublication(plan,runtime,recipe)
     owner.inspect_source(registered)
     if effect=='push':

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 
@@ -49,10 +50,25 @@ class GitHubPublication:
         except (UnicodeError, ValueError) as exc:
             raise Halt('publication_response_invalid') from exc
 
+    def _remote_git(self, *args):
+        from plugins.fleet_lifecycle.runtime import Git
+        # Source Git deliberately cannot use a network or credentials. Only the
+        # publisher adapter gets HTTPS plus the already-authenticated, pinned gh
+        # helper, as command-scoped config; the source adapter keeps its own env.
+        source = self.runtime.git
+        helper = '!' + shlex.quote(self.recipe['gh_binary']) + ' auth git-credential'
+        env = {**source.env, 'HOME': str(Path.home()), 'GH_PROMPT_DISABLED': '1',
+               'GIT_CONFIG_COUNT': '3',
+               'GIT_CONFIG_KEY_0': 'protocol.https.allow', 'GIT_CONFIG_VALUE_0': 'always',
+               'GIT_CONFIG_KEY_1': 'credential.helper', 'GIT_CONFIG_VALUE_1': '',
+               'GIT_CONFIG_KEY_2': 'credential.https://github.com.helper', 'GIT_CONFIG_VALUE_2': helper}
+        return Git(source.executable, source.workspace, env).call(*args)
+
     def _refs(self):
         p, r = self.plan.data, self.recipe
-        raw = self.runtime.git.call('ls-remote', 'origin', 'refs/heads/' + r['target_branch'],
-                                    'refs/heads/' + p['branch']).decode()
+        self._binary()
+        raw = self._remote_git('ls-remote', 'origin', 'refs/heads/' + r['target_branch'],
+                               'refs/heads/' + p['branch']).decode()
         rows = {}
         for line in raw.splitlines():
             match = re.fullmatch(r'([0-9a-f]{40})\t(refs/heads/.+)', line)
@@ -87,8 +103,9 @@ class GitHubPublication:
         require(self.registered is not None and self.registered['head'] == head, 'publication_source_changed')
         self.runtime.git.guard(self.plan.data['branch'], head)
         self.runtime.git.clean()
+        self._binary()
         try:
-            self.runtime.git.call('push', 'origin', head + ':refs/heads/' + self.plan.data['branch'])
+            self._remote_git('push', 'origin', head + ':refs/heads/' + self.plan.data['branch'])
         except Exception as exc:
             if isinstance(exc, Halt) and exc.code == 'interrupted_action':
                 raise
