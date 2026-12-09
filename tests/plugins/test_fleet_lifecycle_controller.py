@@ -563,6 +563,10 @@ def embedded_native_helper(tmp_path, monkeypatch, recording_native_facade):
     from plugins.fleet_lifecycle import reviewer
     from plugins.fleet_lifecycle.controller import canonical, digest
     module = recording_native_facade
+    # This legacy fixture returns a completed facade response, not native output.
+    # Typed generation/decoding is exercised by the dedicated real-helper tests.
+    from plugins.fleet_lifecycle import review_schema
+    monkeypatch.setattr(review_schema, "install_verdict_schema", lambda *_args: None)
     p = plan_data(tmp_path)
     home = Path(p["profiles"]["reviewer"]["home"]); home.mkdir()
     owner = tmp_path / "unit-os-home"; owner.mkdir()
