@@ -114,6 +114,9 @@ def scope_envelope(state, runtime, *, phase='held_scope_review'):
                 'candidate': {'owner_brief': contract['description'], 'scope': state['proposal'],
                               'plan': plan},
                 'verification': {'state': 'proposed_not_executed', 'recipe': plan.get('verification')}}
+    if phase == 'held_scope_review':
+        from plugins.fleet_lifecycle.review_context import held_review_evidence
+        envelope['review_evidence'] = held_review_evidence(envelope, state, contract)
     if phase == 'execution_scope_review':
         require(state['execution_package_hash'] == digest(canonical(state['execution_package'])), 'flow_identity_changed')
         envelope['binding']['diff_hash'] = state['execution_package_hash']
