@@ -1,8 +1,51 @@
 """Controller-supplied review evidence, not new worker authority or enforcement."""
+import copy
 from pathlib import Path
 import re
 
 from plugins.fleet_lifecycle.controller import digest, read_regular, require
+
+
+def held_review_evidence(envelope, state, contract):
+    """Expose held-stage identity without presenting a draft gate as approval."""
+    held = state['held_scope']
+    plan = held['plan']
+    require(envelope['binding']['phase'] == 'held_scope_review'
+            and held['stage'] == 'held_scope_prepared_not_admitted'
+            and held['execution_authorized'] is False
+            and held['requires_eligibility_refresh'] is True, 'review_failed')
+    require(envelope['binding']['manifest_hash'] == held['plan_hash']
+            and contract['contract_sha256'] == plan['contract_hash']
+            and digest(contract['description'].encode()) == plan['brief_sha256'],
+            'flow_source_changed')
+    return {
+        'stage': held['stage'],
+        'execution_authorized': False,
+        'authorization': {
+            'implementation_task_id': plan['task_id'],
+            'planning_gate_task_id': plan['gate']['task_id'],
+            'approval_carrier_task_id': None,
+            'approval_purpose': 'unpublished_syntax_placeholder',
+            'admission': None,
+            'plan_sha256': held['plan_hash'],
+            'explanation': 'Held planning uses an unpublished gate placeholder only for syntax '
+                           'validation. It is not an existing approval carrier, decision or '
+                           'execution authority. Eligibility publication and fresh strict staging '
+                           'must create and bind real, distinct approval carriers before admission '
+                           'or execution; a carrier must not equal the implementation task.',
+        },
+        'source': {
+            **{key: copy.deepcopy(contract[key])
+               for key in ('issue_id', 'linear_id', 'title', 'relations')},
+            'contract_sha256': contract['contract_sha256'],
+            'brief_sha256': plan['brief_sha256'],
+            'explanation': 'These fields identify the current frozen source. Related issues and '
+                           'references in the unchanged brief may name historical attempts; '
+                           'their presence alone does not establish adoption or execution reuse. '
+                           'Evaluate the current source identity and proposed scope, and retain '
+                           'all actual drift or preservation findings.',
+        },
+    }
 
 
 def execution_review_evidence(envelope, state, runtime):
